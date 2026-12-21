@@ -227,6 +227,8 @@ export type {
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,
+  AttentionPriorityScore,
+  AttentionPrioritizationMeta,
   AttentionSourceKind,
   AttentionStale,
   AttentionStaleReason,
@@ -320,7 +322,9 @@ export {
   LOW_TRUST_REVIEW_PRESET,
   LOW_TRUST_REVIEW_PRESET_VERSION,
   LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION,
+  LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
   LOW_TRUST_TOOL_CLASSES,
+  isLowTrustPullRequestProposalToolAllowed,
   type TrustPreset,
   type LowTrustToolClass,
   type LowTrustOutputPromotionTarget,
@@ -395,6 +399,7 @@ export * from "./google-sign-in-deployment.js";
 export * from "./github-connectors.js";
 export * from "./asana-connectors.js";
 export * from "./buffer-connectors.js";
+export * from "./dreamdata-connectors.js";
 export * from "./linkedin-connectors.js";
 export {
   BLOCKED_MCP_PROVIDERS,
@@ -1630,6 +1635,7 @@ export type {
   ToolAppMetadataPreflightAttempt,
   ToolAppMetadataPreflightResult,
   ToolOAuthClientRegistrationSource,
+  ToolOAuthHandoff,
   ToolOAuthStartResult,
   ToolActionRequest,
   ToolAccessDecision,

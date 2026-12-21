@@ -5,6 +5,7 @@ import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { queryKeys } from "@/lib/queryKeys";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
@@ -36,7 +37,7 @@ import { uiRefresh } from "@/lib/ui-refresh";
 import { AgentAvatar } from "./AgentAvatar";
 import { agentChatPinKey } from "./AgentChatPin";
 import { taskPinKey } from "@/lib/navigation-pin-keys";
-import { PinnedNavigationList, type PinnedNavigationItem } from "./PinnedNavigationList";
+import { PinnedNavigationList, type PinnedNavigationItem } from "./SortablePinnedDnd";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
 import { SidebarProjectTasks } from "./SidebarProjectTasks";
@@ -195,7 +196,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     pinnedTasks,
     hasMore: hasMoreRecentTasks,
     loadMore: loadMoreRecentTasks,
-  } = useRecentTasks({ companyId, userId, pinnedTaskIds });
+  } = useRecentTasks({ companyId: session.isSuccess ? companyId : null, userId, pinnedTaskIds });
   const { isMobile, setSidebarOpen } = useSidebar();
   // Warm opens only while the Recents list is on screen. Switching between
   // agent chat threads keeps a stable navigation key so it does not tear down
@@ -213,8 +214,9 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   });
   const { openNewIssue } = useDialogActions();
   const tasksPrefetchHandlers = useInboxMinePrefetchHandlers(companyId, { userId, target: "issues" });
+  const chatChromeReady = useChatInitialLoadSettled();
   const attentionCount = useCoordinatorAttentionCount(companyId);
-  const { data: projects } = useQuery({ ...companyProjectsQuery(companyId!), enabled: !!companyId });
+  const { data: projects } = useQuery({ ...companyProjectsQuery(companyId!), enabled: !!companyId && chatChromeReady });
   const agentList = agents.data ?? NO_AGENTS;
   const chatList = chats.data ?? NO_CHATS;
   const projectList = projects ?? NO_PROJECTS;

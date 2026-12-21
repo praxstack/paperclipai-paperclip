@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, gte, inArray, lt, ne, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, gte, inArray, lt, ne, sql } from "drizzle-orm";
 import { agents, costEvents, type Db } from "@paperclipai/db";
 import { canonicalJson } from "@paperclipai/shared/portability-hash";
 import {
@@ -451,16 +451,37 @@ export function agentRecordQueries(db: Db) {
     }));
   }
 
-  async function getById(id: string) {
+  const {
+    adapterConfig: _restrictedAdapterConfig,
+    runtimeConfig: _restrictedRuntimeConfig,
+    lifecycleOperation: _restrictedLifecycleOperation,
+    lifecycleRequiredPluginIds: _restrictedLifecycleRequiredPluginIds,
+    harnessVerifiedDigest: _restrictedHarnessVerifiedDigest,
+    harnessVerifiedAt: _restrictedHarnessVerifiedAt,
+    ...restrictedAgentColumns
+  } = getTableColumns(agents);
+
+  async function getByIdInternal(id: string, options?: { restricted?: boolean }) {
     const { start, end } = currentUtcMonthWindow();
     const startIso = start.toISOString();
     const endIso = end.toISOString();
     const outerCompanyId = sql`${agents}.${sql.identifier(agents.companyId.name)}`;
     const outerReportsTo = sql`${agents}.${sql.identifier(agents.reportsTo.name)}`;
     const outerId = sql`${agents}.${sql.identifier(agents.id.name)}`;
+    const agentSelection = options?.restricted
+      ? {
+          ...restrictedAgentColumns,
+          adapterConfig: sql<Record<string, unknown>>`'{}'::jsonb`,
+          runtimeConfig: sql<Record<string, unknown>>`'{}'::jsonb`,
+          lifecycleOperation: sql<null>`null`,
+          lifecycleRequiredPluginIds: sql<string[]>`'[]'::jsonb`,
+          harnessVerifiedDigest: sql<null>`null`,
+          harnessVerifiedAt: sql<null>`null`,
+        }
+      : agents;
     const result = await db
       .select({
-        agent: agents,
+        agent: agentSelection,
         reportingChain: agentReportingChainJsonbSubquery(outerCompanyId, outerReportsTo).as("reporting_chain"),
         spentMonthlyCents: sql<number>`(
           select coalesce(sum(ce.cost_cents), 0)::double precision
@@ -483,7 +504,8 @@ export function agentRecordQueries(db: Db) {
         readAgentReportingChain(db, flatRow),
         hydrateAgentSpend([flatRow]).then((rows) => rows[0]!),
       ]);
-      return normalizeAgentRow(hydrated, chainRows);
+      const normalized = normalizeAgentRow(hydrated, chainRows);
+      return options?.restricted ? { ...normalized, adapterConfig: {}, runtimeConfig: {} } : normalized;
     }
     const chainRows =
       typeof result.reportingChain === "string"
@@ -491,23 +513,66 @@ export function agentRecordQueries(db: Db) {
         : (result.reportingChain ?? []);
     return normalizeAgentRow(
       {
-        ...result.agent,
+        ...(result.agent as typeof agents.$inferSelect),
         spentMonthlyCents: Number(result.spentMonthlyCents ?? 0),
       },
       chainRows,
     );
   }
 
-  async function getScopeById(id: string): Promise<{ id: string; companyId: string } | null> {
+  function getById(id: string) {
+    return getByIdInternal(id);
+  }
+
+  function getRestrictedById(id: string) {
+    return getByIdInternal(id, { restricted: true });
+  }
+
+  function selectAgentProjectionById<T>(
+    columns: Parameters<typeof db.select>[0],
+    id: string,
+  ): Promise<T | null> {
     return db
-      .select({
-        id: agents.id,
-        companyId: agents.companyId,
-      })
+      .select(columns)
       .from(agents)
       .where(eq(agents.id, id))
       .limit(1)
-      .then((rows) => rows[0] ?? null);
+      .then((rows) => (rows[0] as T | undefined) ?? null);
+  }
+
+  function getScopeById(id: string): Promise<{ id: string; companyId: string } | null> {
+    return selectAgentProjectionById<{ id: string; companyId: string }>(
+      { id: agents.id, companyId: agents.companyId },
+      id,
+    );
+  }
+
+  function getRuntimeScopeById(
+    id: string,
+  ): Promise<{ id: string; companyId: string; adapterType: string } | null> {
+    return selectAgentProjectionById<{ id: string; companyId: string; adapterType: string }>(
+      { id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType },
+      id,
+    );
+  }
+
+  function getSkillConfigById(
+    id: string,
+  ): Promise<{ id: string; companyId: string; adapterType: string; adapterConfig: Record<string, unknown> } | null> {
+    return selectAgentProjectionById<{
+      id: string;
+      companyId: string;
+      adapterType: string;
+      adapterConfig: Record<string, unknown>;
+    }>(
+      {
+        id: agents.id,
+        companyId: agents.companyId,
+        adapterType: agents.adapterType,
+        adapterConfig: agents.adapterConfig,
+      },
+      id,
+    );
   }
 
   async function getIdentityById(id: string) {
@@ -595,5 +660,5 @@ export function agentRecordQueries(db: Db) {
   }
 
   return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyOrgAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
-    getById, getScopeById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
+    getById, getRestrictedById, getScopeById, getRuntimeScopeById, getSkillConfigById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
 }

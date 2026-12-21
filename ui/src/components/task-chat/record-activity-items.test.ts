@@ -256,6 +256,47 @@ describe("record-activity-items", () => {
     }
   });
 
+  it("builds filtered tableHref with record IDs and filterOverride for table and bulk cards", () => {
+    const id1 = "11111111-1111-4111-8111-111111111111";
+    const id2 = "22222222-2222-4222-8222-222222222222";
+    const id3 = "33333333-3333-4333-8333-333333333333";
+    const rec1 = makeRecord({ id: id1, title: "X Launch Thread", databaseId: DB_DELIVERABLES_ID });
+    const rec2 = makeRecord({ id: id2, title: "Docs Quickstart", databaseId: DB_DELIVERABLES_ID });
+    const rec3 = makeRecord({ id: id3, title: "Slack Campaign", databaseId: DB_CAMPAIGNS_ID });
+
+    const tableItems = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-1", entityId: id1, details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" } }),
+        makeEvent({ id: "evt-2", entityId: id2, details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" } }),
+      ],
+      new Map([[id1, rec1], [id2, rec2]]),
+      dbs,
+    );
+    expect(tableItems[0]?.presentation.variant).toBe("table");
+    if (tableItems[0]?.presentation.variant === "table") {
+      const parsed = new URL(tableItems[0].presentation.tableHref!, "https://example.test");
+      expect(parsed.pathname).toBe("/records/marketing/deliverables");
+      expect(parsed.searchParams.get("ids")).toBe(`${id1},${id2}`);
+      expect(parsed.searchParams.get("filterOverride")).toBe("1");
+    }
+
+    const bulkItems = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-1", entityId: id1, details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" } }),
+        makeEvent({ id: "evt-3", entityId: id3, details: { databaseId: DB_CAMPAIGNS_ID, databasePath: "marketing/campaigns" } }),
+      ],
+      new Map([[id1, rec1], [id3, rec3]]),
+      dbs,
+    );
+    expect(bulkItems[0]?.presentation.variant).toBe("bulk");
+    if (bulkItems[0]?.presentation.variant === "bulk") {
+      const delivGroup = bulkItems[0].presentation.groups.find((g) => g.id === DB_DELIVERABLES_ID);
+      const parsed = new URL(delivGroup!.tableHref!, "https://example.test");
+      expect(parsed.searchParams.get("ids")).toBe(id1);
+      expect(parsed.searchParams.get("filterOverride")).toBe("1");
+    }
+  });
+
   it("groups records across multiple databases in the same run into a BulkMutationSummaryCard", () => {
     const rec1 = makeRecord({ id: "rec-1", title: "Slack Campaign", databaseId: DB_CAMPAIGNS_ID });
     const rec2 = makeRecord({ id: "rec-2", title: "X Thread", databaseId: DB_DELIVERABLES_ID });
@@ -771,6 +812,363 @@ describe("record-activity-items", () => {
     if (tableItems[0]?.presentation.variant === "table") {
       expect(tableItems[0].presentation.rows[0]?.cells.channels?.text).toBe("X / Twitter, LinkedIn");
       expect(tableItems[0].presentation.rows[1]?.cells.channels?.text).toBe("LinkedIn");
+    }
+  });
+
+  it("formats unresolved multi_select option IDs consistently across summary, table, and diffs", () => {
+    const baseDb = dbs.get(DB_DELIVERABLES_ID)!;
+    const dbWithMultiSelect: RecordDatabaseDetail = {
+      ...baseDb,
+      columns: [
+        ...baseDb.columns,
+        {
+          id: "col-channels",
+          companyId: "co-1",
+          databaseId: DB_DELIVERABLES_ID,
+          key: "channels",
+          name: "Channels",
+          description: null,
+          kind: "multi_select",
+          required: false,
+          position: 4,
+          config: {
+            options: [{ id: "opt-x", key: "x", label: "X / Twitter" }],
+          },
+          relationTargetDatabaseId: null,
+          pairedColumnId: null,
+          isCanonicalEdgeOwner: false,
+          archivedAt: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+    };
+    const rec1 = makeRecord({
+      id: "rec-ms-unresolved-1",
+      title: "Mixed Option Post",
+      databaseId: DB_DELIVERABLES_ID,
+      properties: { channels: ["opt-x", "opt-legacy"] },
+    });
+    const rec2 = makeRecord({
+      id: "rec-ms-unresolved-2",
+      title: "Legacy Option Post",
+      databaseId: DB_DELIVERABLES_ID,
+      properties: { channels: ["opt-legacy"] },
+    });
+
+    const singleItems = buildRecordActivityItems(
+      [makeEvent({ id: "evt-ms-u1", entityId: rec1.id, details: { databaseId: DB_DELIVERABLES_ID } })],
+      new Map([[rec1.id, rec1]]),
+      new Map([[DB_DELIVERABLES_ID, dbWithMultiSelect]]),
+    );
+    expect(singleItems[0]?.presentation.variant).toBe("single");
+    if (singleItems[0]?.presentation.variant === "single") {
+      const prop = singleItems[0].presentation.record.properties.find((p) => p.key === "channels");
+      expect(prop?.value).toBe("X / Twitter, opt-legacy");
+    }
+
+    const updatedItems = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-ms-u2",
+          action: "record.updated",
+          entityId: rec1.id,
+          details: { databaseId: DB_DELIVERABLES_ID, propertyKeys: ["channels"] },
+        }),
+      ],
+      new Map([[rec1.id, rec1]]),
+      new Map([[DB_DELIVERABLES_ID, dbWithMultiSelect]]),
+    );
+    expect(updatedItems).toHaveLength(1);
+    expect(updatedItems[0]?.presentation.variant).toBe("updated");
+    if (updatedItems[0]?.presentation.variant === "updated") {
+      expect(updatedItems[0].presentation.diffs[0]?.after?.text).toBe("X / Twitter, opt-legacy");
+    }
+
+    const tableItems = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-ms-t1", entityId: rec1.id, details: { databaseId: DB_DELIVERABLES_ID } }),
+        makeEvent({ id: "evt-ms-t2", entityId: rec2.id, details: { databaseId: DB_DELIVERABLES_ID } }),
+      ],
+      new Map([
+        [rec1.id, rec1],
+        [rec2.id, rec2],
+      ]),
+      new Map([[DB_DELIVERABLES_ID, dbWithMultiSelect]]),
+    );
+    expect(tableItems).toHaveLength(1);
+    expect(tableItems[0]?.presentation.variant).toBe("table");
+    if (tableItems[0]?.presentation.variant === "table") {
+      expect(tableItems[0].presentation.rows[0]?.cells.channels?.text).toBe("X / Twitter, opt-legacy");
+      expect(tableItems[0].presentation.rows[1]?.cells.channels?.text).toBe("opt-legacy");
+    }
+  });
+
+  it("emits a companion restricted notice alongside readable records in a mixed readable + restricted burst", () => {
+    const visibleRec = makeRecord({
+      id: "rec-open-1",
+      title: "Public Launch Post",
+      databaseId: DB_DELIVERABLES_ID,
+    });
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-open-1",
+          entityId: visibleRec.id,
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+        makeEvent({
+          id: "evt-secret-1",
+          entityId: "rec-secret-1",
+          createdAt: new Date("2026-12-16T01:00:05.000Z"),
+          details: { databaseId: "db-secret", databasePath: "finance/budgets", redacted: true },
+        }),
+      ],
+      new Map([[visibleRec.id, visibleRec]]),
+      dbs,
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("single");
+    expect(items[0]?.supplementaryNotices).toEqual([
+      expect.objectContaining({
+        variant: "redacted",
+        notice: expect.objectContaining({
+          kind: "redacted",
+          databasePath: "Restricted database",
+          message: "Restricted record",
+        }),
+      }),
+    ]);
+    expect(JSON.stringify(items)).not.toContain("finance/budgets");
+  });
+
+  it("preserves both omitted limited-preview records and failed Retry state in a mixed failed + omitted burst", () => {
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-omitted-1",
+          entityId: "rec-omitted-1",
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+        makeEvent({
+          id: "evt-failed-1",
+          entityId: "rec-failed-1",
+          createdAt: new Date("2026-12-16T01:00:05.000Z"),
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+      ],
+      new Map(),
+      dbs,
+      new Set(),
+      new Set(),
+      {
+        failedRecordErrors: new Map([["rec-failed-1", "Gateway timeout"]]),
+        omittedRecordIds: new Set(["rec-omitted-1"]),
+      },
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("bulk");
+    if (items[0]?.presentation.variant === "bulk") {
+      expect(items[0].presentation.groups).toHaveLength(1);
+      expect(items[0].presentation.groups[0]?.totalCount).toBe(1);
+      expect(items[0].presentation.groups[0]?.rows).toHaveLength(0);
+    }
+    expect(items[0]?.supplementaryNotices).toEqual([
+      expect.objectContaining({
+        variant: "error",
+        recordIds: ["rec-failed-1"],
+        notice: expect.objectContaining({
+          kind: "error",
+          detail: "Gateway timeout",
+        }),
+      }),
+    ]);
+  });
+
+  it("preserves readable records alongside an error Retry notice in a mixed hydrated + failed burst", () => {
+    const visibleRec = makeRecord({
+      id: "rec-ok-1",
+      title: "Loaded Deliverable",
+      databaseId: DB_DELIVERABLES_ID,
+    });
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-ok-1",
+          entityId: visibleRec.id,
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+        makeEvent({
+          id: "evt-err-1",
+          entityId: "rec-err-1",
+          createdAt: new Date("2026-12-16T01:00:05.000Z"),
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+      ],
+      new Map([[visibleRec.id, visibleRec]]),
+      dbs,
+      new Set(),
+      new Set(),
+      {
+        failedRecordErrors: new Map([["rec-err-1", "Temporary 503 error"]]),
+      },
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("single");
+    if (items[0]?.presentation.variant === "single") {
+      expect(items[0].presentation.record.id).toBe("rec-ok-1");
+    }
+    expect(items[0]?.supplementaryNotices).toEqual([
+      expect.objectContaining({
+        variant: "error",
+        recordIds: ["rec-err-1"],
+        notice: expect.objectContaining({
+          kind: "error",
+          detail: "Temporary 503 error",
+        }),
+      }),
+    ]);
+  });
+
+  it("excludes archived record IDs from tableHref in mixed single-DB bursts", () => {
+    const activeId = "11111111-1111-4111-8111-111111111111";
+    const archivedInRunId = "22222222-2222-4222-8222-222222222222";
+    const archivedLaterId = "33333333-3333-4333-8333-333333333333";
+
+    const activeRec = makeRecord({
+      id: activeId,
+      title: "Active Deliverable",
+      databaseId: DB_DELIVERABLES_ID,
+    });
+    const archivedInRunRec = makeRecord({
+      id: archivedInRunId,
+      title: "Archived In Run",
+      databaseId: DB_DELIVERABLES_ID,
+      archivedAt: "2026-12-16T01:00:02.000Z",
+    });
+    const archivedLaterRec = makeRecord({
+      id: archivedLaterId,
+      title: "Archived Later",
+      databaseId: DB_DELIVERABLES_ID,
+      archivedAt: "2026-12-16T02:00:00.000Z",
+    });
+
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-active",
+          action: "record.updated",
+          entityId: activeId,
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+        makeEvent({
+          id: "evt-arch-run",
+          action: "record.updated",
+          entityId: archivedInRunId,
+          createdAt: new Date("2026-12-16T01:00:02.000Z"),
+          details: {
+            databaseId: DB_DELIVERABLES_ID,
+            databasePath: "marketing/deliverables",
+            archived: true,
+          },
+        }),
+        makeEvent({
+          id: "evt-arch-later",
+          action: "record.updated",
+          entityId: archivedLaterId,
+          createdAt: new Date("2026-12-16T01:00:03.000Z"),
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+      ],
+      new Map([
+        [activeId, activeRec],
+        [archivedInRunId, archivedInRunRec],
+        [archivedLaterId, archivedLaterRec],
+      ]),
+      dbs,
+    );
+
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("table");
+    if (items[0]?.presentation.variant === "table") {
+      expect(items[0].presentation.tableHref).toBe(
+        `/records/marketing/deliverables?ids=${encodeURIComponent(activeId)}&filterOverride=1`,
+      );
+    }
+  });
+
+  it("excludes archived IDs from mixed bulk groups and uses unfiltered database href for archive-only groups", () => {
+    const activeDelivId = "11111111-1111-4111-8111-111111111111";
+    const archivedDelivId = "22222222-2222-4222-8222-222222222222";
+    const archivedCampaignId = "33333333-3333-4333-8333-333333333333";
+
+    const activeDeliv = makeRecord({
+      id: activeDelivId,
+      title: "Active Deliverable",
+      databaseId: DB_DELIVERABLES_ID,
+    });
+    const archivedDeliv = makeRecord({
+      id: archivedDelivId,
+      title: "Archived Deliverable",
+      databaseId: DB_DELIVERABLES_ID,
+      archivedAt: "2026-12-16T01:00:02.000Z",
+    });
+    const archivedCampaign = makeRecord({
+      id: archivedCampaignId,
+      title: "Archived Campaign",
+      databaseId: DB_CAMPAIGNS_ID,
+      databasePath: "marketing/campaigns",
+      archivedAt: "2026-12-16T01:00:03.000Z",
+    });
+
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-b1",
+          action: "record.updated",
+          entityId: activeDelivId,
+          details: { databaseId: DB_DELIVERABLES_ID, databasePath: "marketing/deliverables" },
+        }),
+        makeEvent({
+          id: "evt-b2",
+          action: "record.updated",
+          entityId: archivedDelivId,
+          createdAt: new Date("2026-12-16T01:00:02.000Z"),
+          details: {
+            databaseId: DB_DELIVERABLES_ID,
+            databasePath: "marketing/deliverables",
+            archived: true,
+          },
+        }),
+        makeEvent({
+          id: "evt-b3",
+          action: "record.updated",
+          entityId: archivedCampaignId,
+          createdAt: new Date("2026-12-16T01:00:03.000Z"),
+          details: {
+            databaseId: DB_CAMPAIGNS_ID,
+            databasePath: "marketing/campaigns",
+            archived: true,
+          },
+        }),
+      ],
+      new Map([
+        [activeDelivId, activeDeliv],
+        [archivedDelivId, archivedDeliv],
+        [archivedCampaignId, archivedCampaign],
+      ]),
+      dbs,
+    );
+
+    expect(items).toHaveLength(1);
+    expect(items[0]?.presentation.variant).toBe("bulk");
+    if (items[0]?.presentation.variant === "bulk") {
+      const delivGroup = items[0].presentation.groups.find((g) => g.id === DB_DELIVERABLES_ID);
+      const campaignGroup = items[0].presentation.groups.find((g) => g.id === DB_CAMPAIGNS_ID);
+      expect(delivGroup?.tableHref).toBe(
+        `/records/marketing/deliverables?ids=${encodeURIComponent(activeDelivId)}&filterOverride=1`,
+      );
+      expect(campaignGroup?.tableHref).toBe("/records/marketing/campaigns");
     }
   });
 });
