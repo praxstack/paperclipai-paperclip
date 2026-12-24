@@ -79,6 +79,9 @@ an `includeAssignment` option, `paperclip_grok_request_turn` can return the
 current `offer` with schemas for task lookup, creation and completion. Use
 that offer directly. After acceptance, load the full catalog once with
 `paperclip_grok_read` if you need an operation in `deferredToolIds`.
+For an existing task, use its known UUID or find it with `search_tasks` by
+identifier or title. If the offer includes `get_task` and you need more detail,
+pass the matching result's `id` as `taskId`. The normal task permissions apply.
 
 Set `includeAssignment: true` on `paperclip_grok_request_turn` or
 `paperclip_grok_request_work` for the full current offer. Explicit `false`
@@ -114,9 +117,10 @@ that requires a file output.
 
 An assignment wake requests a Grok routine. The authenticated
 `paperclip_grok_ack_wake` receipt supplies `assignmentId` for a current offer.
-For a mailbox wake, set `includeAssignment` to true when the tool supports it.
-The authenticated response then includes the same authorized `assignment` as
-`paperclip_grok_read`, saving one tool call. The webhook carries only references.
+For a mailbox wake, set `includeAssignment` to true when the tool supports it
+to request an inline offer. A verified direct message from the pairing operator
+can include a compact offer even when this field is omitted. Set it to false
+to request a receipt without the offer. The webhook carries only references.
 If only the ID is returned, use `paperclip_grok_read`. Accept offered work
 separately with `paperclip_grok_accept`. When the Runner is connected,
 Paperclip can wait up to twelve seconds for the acceptance receipt. If the
@@ -124,13 +128,14 @@ call returns pending, check the original request ID with
 `paperclip_grok_operation_status` before starting work. Never send a second
 accept request with a new ID.
 
-An offered assignment for a verified message from the pairing operator in a
-personal Paperclip chat can include `deferredToolIds`. The `tools` field
-includes the completion, context, history, and progress schemas. For an
-operation listed in `deferredToolIds`, accept the offer and call
-`paperclip_grok_read` once with the same assignment ID to get the full
-catalog. A self-contained reply uses the supplied schemas and can finish
-without a second read.
+A compact direct chat offer includes the conversation context, agent
+instructions, a reply report, and the context and history schemas. For a
+self-contained reply, follow the acceptance receipt's completion instructions
+when present. Otherwise check the inbox. Verify each completion criterion
+and fill in the report's completion claim and exact reply before submitting it.
+For a request that needs another workflow or a deferred
+operation, accept the offer and call `paperclip_grok_read` once with the same
+assignment ID to get the full context, guidance, and tool catalog.
 
 When `offerAvailable` is false, stop handling that wake. Older clients can still
 read the mailbox. Once the Bot accepts that work,
@@ -145,9 +150,20 @@ admission and a new assignment wake.
 If a tool returns pending, poll `paperclip_grok_operation_status` with the same
 assignment and request IDs for its durable outcome. Do not repeat it under a new
 ID or perform dependent work first. An unknown outcome requires reconciliation.
-For a short self-contained reply, check `paperclip_grok_inbox` once just before
-reporting. For longer work, also check after substantial steps where feedback
-can change your next action. Resume from the last processed `nextCursor` for
+When the accepted receipt for a verified direct chat includes `feedback` and
+`completionInstructions`, follow them for a self-contained reply. The
+`paperclip_grok_report_and_finish` action through `paperclip_grok_tool` checks the
+assignment's feedback, submits the report, and finishes through the Runner. It
+uses the outer `requestId` for finish and a separate `reportRequestId` in
+`arguments`. If the offer supplies a reply template, verify the criteria and
+fill in the exact reply and completion claim. Otherwise use the usual report
+arguments. If the call asks for feedback, read `get_task_history` and update
+the report before retrying.
+
+For a short self-contained reply without that receipt guidance, check
+`paperclip_grok_inbox` once just before reporting. For longer work, also check
+after substantial steps where feedback can change your next action. Resume
+from the last processed `nextCursor` for
 the current binding and generation, or zero initially. Continue paging only
 when the page contains 50 items and the cursor advances. Stop work for any
 fenced assignment. Use `get_task_history` when you need more context or find
@@ -172,7 +188,8 @@ file names in the new task's description. Keep work the user expects during the
 current turn in the intake prompt. The current intake tool gives this guidance to
 Grok even when its routine uses earlier setup wording.
 
-Prefer one call to `paperclip_grok_finish` to report and finish. Provide
+For work without the direct chat receipt guidance, prefer one call to
+`paperclip_grok_finish` to report and finish. Provide
 `reportRequestId`, a distinct `requestId` for the finish, and a `report` with
 `name` set to `paperclip_finish` or `paperclip_block` and the tool's
 `arguments`. Omit `result`. Runner must accept the report before Paperclip
