@@ -55,6 +55,13 @@ Grok can accept a trigger without running the routine. [Grok routine triggers](h
 authenticated reply before choosing **Done**. This creates no task. Use
 **Save & exit** to preserve unfinished setup.
 
+Only **Copy routine instructions** supplies text for the saved webhook routine.
+**Copy connection instructions** and **Copy tool refresh prompt** are separate
+one-time chat requests. In Grok Desktop **Activity**, long paragraphs in the
+saved routine can appear cut off. If a sentence looks incomplete, compare it
+with the full routine prompt in Paperclip. A shortened preview does not tell
+you which instructions Grok ran.
+
 Manage the Bot from its agent's **Runtime** settings. This shows connection
 health, routine configuration, and verification. Model selection, local paths,
 and runtime tests are managed outside Paperclip. **Verify connection** starts a
@@ -247,6 +254,9 @@ For a mailbox wake, set `includeAssignment` to true when the tool supports it
 to request an inline offer. A verified direct message from the pairing operator
 can include a compact offer even when this field is omitted. Set it to false
 to request a receipt without the offer. The webhook carries only references.
+If the run loses the task or starts stopping during the inbox lookup, the
+acknowledgment can succeed with `offerAvailable: false`. Stop without starting
+work, even if an earlier response included the assignment.
 If only the ID is returned, use `paperclip_grok_read`. Accept offered work
 with `paperclip_grok_accept` unless the offer explicitly supports accepting
 and answering together. When the Runner is connected,
@@ -479,7 +489,10 @@ tab. Retry does not clear a hold or verify the routine.
 
 New assignments remain in the durable queue while the Grok connection is
 unverified, revoked, or held for recovery. Readiness is checked before claiming
-a new run or allocating its Runner. Already-admitted session reconciliation
+a new run or allocating its Runner. If a recovery hold starts during preparation,
+Paperclip also blocks the new offer before it reaches the waiting Grok conversation,
+even when that conversation requested the work and needs no webhook.
+Already-admitted session reconciliation
 keeps its recorded authority; it does not gain permission to start new work.
 A configured AI connection pool selects its own provider. Its native tasks use
 the pool's normal admission checks and do not require an unused Grok connection.

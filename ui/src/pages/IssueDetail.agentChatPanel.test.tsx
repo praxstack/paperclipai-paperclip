@@ -675,6 +675,33 @@ describe("AgentChat desktop side panel toggle", () => {
     return { agent, first: queued(1), second: queued(2) };
   }
 
+  it("shows the active Duet warning over a stale queue until a fresh live read restores pickup", async () => {
+    const { agent, first } = duetQueue();
+    const offer = { ...first, status: "running", startedAt: first.createdAt, execution: {
+      phase: "waiting_for_provider", manualPickup: "claude_duet", lastConfirmedActivityAt: first.createdAt,
+      label: "Waiting for Claude Duet", nextAction: "Collect this assignment.",
+    } };
+    const lost = { ...offer, execution: { phase: "waiting_for_provider", cause: "duet_assignment_unavailable",
+      lastConfirmedActivityAt: first.createdAt, label: "Claude Duet assignment unavailable", nextAction: "Wait for this run to end." } };
+    testState.issue = { ...CHAT_ISSUE, executionRunId: null };
+    testState.activeRun = lost;
+    testState.liveRuns = [first];
+    const copy = () => container.querySelector('button[aria-label="Copy pickup prompt"]');
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain(lost.execution.nextAction));
+    expect(container.querySelector(`a[href$="/runs/${first.id}"]`)?.textContent).toContain("View run");
+    expect(copy()).toBeNull();
+    const active = client.getQueryState(queryKeys.issues.activeRun(CHAT_ISSUE.id));
+    expect(active?.data).toMatchObject({ id: first.id, execution: { cause: "duet_assignment_unavailable" } });
+    testState.liveRuns = [offer];
+    await act(async () => {
+      client.setQueryData(queryKeys.issues.liveRuns(CHAT_ISSUE.id), [offer], { updatedAt: active!.dataUpdatedAt + 1 });
+    });
+    await vi.waitFor(() => expect(copy()).not.toBeNull());
+    expect(container.textContent).toContain(offer.execution.nextAction);
+    expect(container.textContent).not.toContain(lost.execution.nextAction);
+  });
+
   it("retires a stopped retry notice when fresh pickup arrives before issue detail", async () => {
     const { agent, first } = duetQueue();
     const stopped = "cancelled-retry";
@@ -711,14 +738,23 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.textContent).toContain("Collect Duet turn 2.");
   });
 
-  it.each([["queued", "both"], ["running", "both"], ["queued", "active"], ["queued", "live"]])(
-    "shows a recorded Duet Stop on reload while the run is still %s (%s)", async (status, source) => {
-    const { agent, first } = duetQueue();
+  it.each([
+    ["queued", "both", "paperclip_runner"],
+    ["running", "both", "paperclip_runner"],
+    ["queued", "active", "paperclip_runner"],
+    ["queued", "live", "paperclip_runner"],
+    ["running", "live", ""],
+  ])("shows a recorded Duet Stop on reload while the run is still %s (%s)", async (status, source, adapterType) => {
+    const { agent, first, second } = duetQueue();
+    testState.isMobile = source === "live";
     testState.issue = { ...CHAT_ISSUE, executionRunId: first.id };
-    testState.activeRun = { ...first, status, startedAt: status === "running" ? first.createdAt : null, execution: {
-      phase: "finishing", label: "Stopping in Paperclip", canStop: false, cause: "duet_stopping",
-      nextAction: "Paperclip is stopping this run. Check Claude Duet for work that may still be running.",
-    } };
+    testState.activeRun = {
+      ...first, status, adapterType, startedAt: status === "running" ? first.createdAt : null,
+      execution: {
+        phase: "finishing", label: "Stopping in Paperclip", canStop: false, cause: "duet_stopping",
+        nextAction: "Paperclip is stopping this run. Check Claude Duet for work that may still be running.",
+      },
+    };
     testState.liveRuns = [source === "active" ? first : testState.activeRun];
     if (source === "live") testState.activeRun = first;
     await renderChat(testState.issue, { agent });
@@ -726,6 +762,42 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.querySelector('button[aria-label="Copy pickup prompt"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
     expect(container.textContent).not.toContain("Working");
+    expect(container.textContent?.match(/Stopping in Paperclip/g)).toHaveLength(1);
+    const guidance = container.querySelector('[role="status"] a[href="https://claude.ai/duet"]');
+    expect(guidance?.parentElement?.textContent).toContain("Check Claude Duet for work that may still be running.");
+    if (source !== "live") return;
+    testState.issue = { ...CHAT_ISSUE, executionRunId: second.id };
+    testState.activeRun = second;
+    testState.liveRuns = [second];
+    await act(async () => {
+      client.setQueryData(queryKeys.issues.liveRuns(CHAT_ISSUE.id), [second]);
+      client.setQueryData(queryKeys.issues.activeRun(CHAT_ISSUE.id), second);
+    });
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Collect Duet turn 2."));
+    expect(container.querySelector('button[aria-label="Copy pickup prompt"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Check Claude Duet");
+    expect(container.textContent).not.toContain("Stopping in Paperclip");
+  });
+
+  it("shows Runtime guidance for a recorded Muse Stop on reload", async () => {
+    const agent: Agent = { ...AGENT, adapterType: "paperclip_runner", adapterConfig: { provider: "muse" } };
+    testState.agent = agent;
+    testState.issue = { ...CHAT_ISSUE, executionRunId: "muse-run" };
+    testState.liveRuns = [{
+      id: "muse-run", status: "running", runtimeMode: "native", invocationSource: "assignment", triggerDetail: null,
+      startedAt: "2026-12-04T15:00:00Z", finishedAt: null, createdAt: "2026-12-04T15:00:00Z",
+      agentId: agent.id, agentName: agent.name, adapterType: agent.adapterType,
+      execution: { phase: "finishing", label: "Stopping in Paperclip", canStop: false, cause: "muse_stopping",
+        nextAction: "Wait for the run to end. Check Runtime for any outstanding worker review." },
+    }];
+    await renderChat(testState.issue, { agent });
+    await vi.waitFor(() => expect(container.textContent).toContain("Stopping in Paperclip"));
+    expect(container.textContent?.match(/Stopping in Paperclip/g)).toHaveLength(1);
+    const guidance = container.querySelector('[role="status"] a[href$="/agents/chief-of-staff/runtime"]');
+    expect(guidance?.parentElement?.textContent).toContain("Check Runtime for any outstanding worker review.");
+    expect(container.querySelector('[data-testid="task-chat-composer-stop"]')).toBeNull();
+    expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
   });
 
   it("hides only the stopping Duet pickup and its open preview during native stop verification", async ({ onTestFinished }) => {

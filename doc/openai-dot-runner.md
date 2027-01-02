@@ -34,15 +34,27 @@ for request routing and qualification across providers.
    previewing consumes no code and creates no grant. No operator sign-in in Dot’s browser is
    needed. The personal `/mcp/paperclip` connection
    cannot execute as Dot.
-   If Dot cannot add the plugin, expand **Set up the plugin manually** in the
-   invitation or runtime settings. Follow the ChatGPT Plugins and OAuth steps
-   there, then return to your Dot conversation to finish setup. If you connected
-   manually before sending the setup prompt, expand **Finish setup in Dot** and
-   choose **Copy verification prompt**. Send it with the connected plugin
-   attached. It verifies event delivery without another pairing code, avatar
-   import or standing permission to reply in chat. Only the signed-in person
-   who paired this Dot can copy that prompt. Other operators can see the
-   connection status and ask that person to finish verification. If Paperclip
+   You can start directly with **Set up the plugin manually** in the
+   invitation. Follow the ChatGPT Plugins and OAuth steps there, then use
+   **Copy pairing code** for Paperclip’s authorization page. After you allow
+   access, return to the invitation and choose **Copy manual setup prompt**.
+   Send it with the connected plugin attached. This one setup message verifies
+   task updates, requests the initial avatar import, and provides instructions
+   for future chat requests. If the clipboard is unavailable, select the
+   visible code or prompt and copy it yourself. The code belongs on Paperclip’s
+   authorization page.
+   In **Harness / Runtime**, choose **Pair Dot** and expand **Set up the
+   plugin manually** for the same **Copy pairing code** action. Paperclip
+   checks the current operator, server, pairing and expiry before copying
+   either the code or the full setup prompt. Reloading clears the code from
+   the page. If you no longer have a valid code, choose **Create a new
+   prompt** to replace it and reuse the same plugin.
+   If you originally sent the full setup prompt or are finishing from Runtime,
+   use **Copy verification prompt** if Dot still needs to confirm task updates.
+   This action verifies event delivery and preserves the existing chat
+   instructions and avatar. Only the signed-in person who paired this Dot can
+   copy these prompts. Other operators can see the connection status and ask
+   that person to finish verification. If Paperclip
    reports that authorization is no longer valid, open this agent’s
    **Harness / Runtime** settings. Choose **Revoke connection**, then **Pair Dot**
    to authorize a new connection before retrying any expired test event.
@@ -181,7 +193,17 @@ missing discovery document. See [OpenAI's authentication guidance](https://devel
 
 ## Assignment protocol
 
+Each Dot event worker can send callbacks for two different bindings at once.
+The worker keeps one callback in flight per binding, even if the binding has
+multiple subscriptions. A slow receiver can still delay other work when both
+slots are busy. The worker waits for active deliveries on shutdown and checks
+the durable queue again on startup.
+
 Events contain mailbox references. A successful webhook only records delivery.
+Before sending or retrying a callback for an assignment or follow-up, Paperclip
+checks that the run still owns the visible task and has not stopped. It also
+filters follow-ups already consumed by the current run. Authority revocation
+notices still use the verified connection so Dot can observe a Stop.
 If an assignment still needs acceptance 45 seconds after delivery, Paperclip
 can send one reminder with a fresh mailbox cursor for the same assignment.
 If an acceptance is pending or its outcome is unknown, Paperclip waits and
@@ -198,15 +220,29 @@ handoff interrupted pickup, drain again after recovery with the saved cursor.
 The same assignment can reappear without a new event or a cursor change.
 If the Dot inbox schema advertises `includeAssignment`, pass
 `includeAssignment: true` when picking up a chat. An eligible offer includes
-`pendingOffer.assignment` on the final page. It is the same authorized compact
-projection as `paperclip_dot_read`. After processing the mailbox fences, check
-that its ID and revision match `pendingOffer` and its status is `offered`.
+`pendingOffer.assignment` on the final page. If the same schema advertises
+`assignmentView: "compact_direct_chat"`, pass that option too. An eligible offer
+returns `offerView: "compact_direct_chat"` and a shorter version of the standard
+chat guide. It retains the exact current message, history, agent and company
+instructions, tools, and completion contract. If Paperclip cannot verify the
+admitted model and match the exact guide block, it returns the usual assignment
+view. A request with only `includeAssignment: true` still receives the same
+authorized projection as `paperclip_dot_read`. After processing the mailbox
+fences, check that its ID and revision match `pendingOffer` and its status is
+`offered`.
 If a live `pendingOffer` has no `assignment`, call `paperclip_dot_read` with the
 offer's `assignmentId` to check the current revision and status.
 If still offered, explicitly accept before `acceptByUnixMs`. Use
 `paperclip_dot_accept` unless the short reply option below applies.
 Reuse the same request ID for retries. Check a pending
 acceptance with `paperclip_dot_operation_status` before executing tools.
+On the same controller, overlapping retries of one operation wait for its
+receipt without sending the command again. Background recovery can still
+resend a pending command with its original ID, including after a reconnect.
+During a server handoff, the server receiving a new command can notify
+the controller on another server after the reservation commits. A missed
+notification leaves the command available for periodic recovery. The
+client can still receive a pending receipt and should reuse its request ID.
 Neither a delivered webhook nor an inbox read starts work.
 
 For a low-risk direct text message from the pairing operator, the offered
@@ -223,6 +259,12 @@ catalog. The offer lists `search_tasks`, `get_task`,
 followed by read tools for context, history, identity, instructions, and
 saved results. Without a verified exact message, the offer keeps its full
 available catalog.
+Both initial views support those same reads after acceptance. For other actions
+from the shorter view, read the full assignment once after acceptance. Use the
+same assignment ID and keep required approvals, corrections and Stop in effect.
+If a task read returns only an assignee ID, use an authorized name lookup from
+the full assignment before replying. Use the name shown in Paperclip and link
+the task or agent profile as appropriate.
 After explicit acceptance, pass a supplied exact task identifier such as
 `ACME-42` directly to `get_task` without searching when the offered schema
 accepts it. For `read_task_document`, do the same when the schema accepts the
@@ -257,9 +299,10 @@ any other action. Existing permission and approval requirements apply.
 Pass the assignment ID, the completed `paperclip_finish` report for
 the exact completion contract, a stable `reportRequestId` and a distinct
 finish `requestId`. Paperclip binds acceptance to that exact proposal.
-Runner records acceptance, the report and finish separately. When the Runner
-is connected to the server handling the request, Paperclip shares one
-12-second receipt wait budget across all three phases.
+Runner records acceptance, the report and finish separately. These phases
+share a 12-second receipt wait budget. If the server handling the request
+has no local controller, it waits up to 2.5 seconds per phase within this
+budget. This gives the owning server time to recover a missed notification.
 After a lost response, repeat the same call with identical arguments.
 If the original finishes during the retry, Paperclip checks the pairing
 and returns the saved result only for the same request IDs and report.
@@ -275,10 +318,10 @@ Dot can call `paperclip_dot_finish` once after explicit acceptance if the
 tool schema supports `report`. Pass the
 `paperclip_finish` name and arguments as `report`, a stable `reportRequestId`,
 and a distinct stable finish `requestId`. Paperclip validates the report and
-passes its canonical result to Runner to finish the turn. When Runner is
-connected to the server handling the request, the report and finish share one
-12-second receipt wait budget. If a retry overlaps completion, the same
-pairing, request IDs and report recover the saved result.
+passes its canonical result to Runner to finish the turn. The report and
+finish share the same 12-second wait budget. The 2.5-second limit per
+phase applies when the server has no local controller. If a retry overlaps
+completion, the same pairing, request IDs and report recover the saved result.
 Use this path for simple replies that require no evidence, files, verification,
 or continuation.
 
@@ -669,9 +712,9 @@ status `paused` does not require an operator resume in these states. The live
 checks continue until the binding and agent lifecycle are both ready. A manual
 pause or pending hire approval still blocks setup.
 
-Enable **OpenAI Dot**, then choose **New Agent → Invite an external agent → Dot**. Copy the setup prompt into your Dot. Paperclip creates a scoped Runner agent and watches connection, event subscription, and a harmless event round trip. If your company requires hire approval, approve the agent before copying its pairing prompt. The test event is sent automatically after the callback is verified; Retry test event remains available if confirmation times out.
+Enable **OpenAI Dot**, then choose **New Agent → Invite an external agent → Dot**. Send the setup prompt to your Dot, or choose the manual plugin steps first. Paperclip creates a scoped Runner agent and watches connection, event subscription, and a harmless event round trip. If your company requires hire approval, approve the agent before copying its pairing prompt. The test event is sent automatically after the callback is verified; Retry test event remains available if confirmation times out.
 
-Event subscriptions last up to 24 hours. Runtime and an open invitation recheck the connection when the last active subscription is due to expire. If it expires, Dot stays paired but cannot start new work. Ask Dot to subscribe to `paperclip.dot.mailbox_updated` again with the same company and binding ID. The connection status updates automatically after renewal.
+Event subscriptions last up to 24 hours. Runtime and an open invitation recheck the connection when the last active subscription is due to expire. If it expires, Dot stays paired but cannot start new work. When the agent is idle, the person who paired it can choose **Copy renewal prompt** in Runtime or the open invitation. Send the prompt in the Dot conversation that uses the existing private plugin. It checks the pairing before asking Dot to renew `paperclip.dot.mailbox_updated` with the existing callback and schedules. The connection status updates automatically after renewal. If the subscription expires or stops during Runner startup, Paperclip checks it again before creating a new offer. Renew task updates and retry the saved run. Work that was already offered keeps its existing pickup deadline.
 
 Reopen setup in the same tab after a reload to finish the same invitation, even if Dot became ready while the page was closed. The tab remembers only the agent ID for the signed-in operator and company until **Done** or **Back**. Paperclip checks that the pairing code is current before copying it. An existing code stays valid until it expires, is used, or is replaced. If setup needs hire approval and its link is missing, use **Refresh approval** in the invitation. The browser keeps the prompt only in page memory. Use a prompt you already copied or choose **Create a new prompt** to replace it. The original window renews an expired code automatically when it still owns the pending prompt. A failed renewal offers a retry. If a newly issued code is already expired, check the device clock and choose **Create a new prompt** to try again. Hermes and Other continue to use the ordinary external-agent invitation flow.
 

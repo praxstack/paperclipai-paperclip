@@ -1762,9 +1762,14 @@ function createSandboxEnvironmentDriver(
 
     if (installed.plugin.status !== "ready") {
       const recovery = pluginWorkerManager?.requestActivationTimeoutRecovery?.(installed.plugin);
-      return recovery === "in_flight" || (input.operation === "acquire" && recovery === "cooldown")
-        ? { state: "worker_unavailable" as const, resolved: installed }
-        : { state: "not_ready" as const, resolved: installed };
+      if (recovery !== "in_flight") {
+        return input.operation === "acquire" && recovery === "cooldown"
+          ? { state: "worker_unavailable" as const, resolved: installed }
+          : { state: "not_ready" as const, resolved: installed };
+      }
+      if (input.operation !== "acquire" || input.pluginId) {
+        return { state: "worker_unavailable" as const, resolved: installed };
+      }
     }
 
     if (input.pluginId) {
@@ -4355,6 +4360,19 @@ function createPluginEnvironmentDriver(
     return { plugin: cached.plugin, driver };
   }
 
+  function assertPluginDriverWorkerRunning(
+    plugin: { id: string },
+    driverLabel: string,
+  ) {
+    if (!workerManager.isRunning(plugin.id)) {
+      throw new PluginWorkerUnavailableError({
+        pluginId: plugin.id,
+        workerStatus: workerManager.getWorker(plugin.id)?.status ?? null,
+        message: `Plugin environment driver "${driverLabel}" has no running worker.`,
+      });
+    }
+  }
+
   async function resolvePluginDriver(config: PluginEnvironmentConfig) {
     const cachedPluginsByKey = pluginDriverCacheIfReal();
     const plugin = await pluginRegistry.getByKey(config.pluginKey);
@@ -4374,9 +4392,7 @@ function createPluginEnvironmentDriver(
     if (!driver) {
       throw new Error(`Plugin "${config.pluginKey}" does not declare environment driver "${config.driverKey}".`);
     }
-    if (!workerManager.isRunning(plugin.id)) {
-      throw new Error(`Plugin environment driver "${pluginDriverProviderKey(config)}" has no running worker.`);
-    }
+    assertPluginDriverWorkerRunning(plugin, pluginDriverProviderKey(config));
     return { plugin, driver };
   }
 
@@ -4423,9 +4439,7 @@ function createPluginEnvironmentDriver(
     if (!declaredDriver) {
       throw new Error(`Plugin "${plugin.pluginKey}" does not declare environment driver "${driverKey}".`);
     }
-    if (!workerManager.isRunning(plugin.id)) {
-      throw new Error(`Plugin environment driver "${plugin.pluginKey}:${driverKey}" has no running worker.`);
-    }
+    assertPluginDriverWorkerRunning(plugin, `${plugin.pluginKey}:${driverKey}`);
 
     const currentConfigStillMatches =
       currentConfig?.pluginKey === plugin.pluginKey && currentConfig.driverKey === driverKey;
