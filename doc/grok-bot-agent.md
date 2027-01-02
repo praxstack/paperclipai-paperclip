@@ -254,6 +254,11 @@ For a mailbox wake, set `includeAssignment` to true when the tool supports it
 to request an inline offer. A verified direct message from the pairing operator
 can include a compact offer even when this field is omitted. Set it to false
 to request a receipt without the offer. The webhook carries only references.
+For a person's new chat message, Paperclip sends this wake when the run starts,
+before the offer exists. The acknowledgment then waits up to twelve seconds for
+that run to offer its work, so keep the call open. If the work is not ready in
+that time, `offerAvailable` is false and the run sends another wake when it has
+work to offer. Retries use the normal wake.
 If the run loses the task or starts stopping during the inbox lookup, the
 acknowledgment can succeed with `offerAvailable: false`. Stop without starting
 work, even if an earlier response included the assignment.
@@ -287,6 +292,10 @@ answer a self-contained text request from the pairing operator in one
 Follow its feedback instructions instead of making a separate inbox check.
 Acceptance, report and finish each keep a distinct stable request ID.
 The wake acknowledgment alone never accepts work.
+The Runner can mask a credential example in the conversation context, such as
+the sample header in an assigned chat connector guide. The compact offer then
+keeps the masked text. Any other difference from the saved execution input
+returns the full offer.
 
 For a complete direct wake, the fresh conversation history can show an
 earlier saved answer once. If the same run produced identical full text
@@ -321,8 +330,10 @@ call to continue. Stop when the finish succeeds. If an operation returns
 `unknown`, stop and reconcile that operation using its returned `requestId`.
 Do not replay an unknown operation.
 
-After a lost response, check the finish ID first. If no finish exists,
-repeat the identical call. A repeat of the short form without a feedback
+After a lost response, check the finish ID first. If operation status returns
+`operation_not_found` for that ID, repeat the identical call, including any
+correction and feedback receipt. A generic error cannot establish that the
+finish is missing. A repeat of the short form without a feedback
 receipt or cursor can also recover the recorded finish after settlement
 when all three operations match. After a definitive report rejection,
 use the separately accepted report flow with a new report ID. Never

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { DOT_EVENT_INBOX_GUIDANCE } from "@paperclipai/shared/external-agent-guidance";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { focusManager, QueryClientProvider } from "@tanstack/react-query";
@@ -205,6 +206,23 @@ describe("DotRunnerConnection", () => {
       status: "ready" as const, connected: true, subscriptionVerified: true, hasPendingChallenge: false,
       pairingExpiresAt: null, challengeExpiresAt: null },
   };
+
+  it("explains why a terminated Dot cannot pair and keeps cleanup available", async () => {
+    apiMock.get.mockResolvedValue({ ...idle, binding: null, agentStatus: "terminated",
+      agentLifecycleState: "terminated", canConfigureConnection: false });
+    const el = await renderConnection();
+    expect(el.querySelector('[role="status"]')?.textContent).toContain("This agent has been terminated");
+    expect([...el.querySelectorAll("button")].some(button => button.textContent === "Pair Dot")).toBe(false);
+    expect(el.querySelector("summary")?.textContent).toBe("ChatGPT cleanup");
+    expect(apiMock.post).not.toHaveBeenCalled();
+  });
+
+  it.each(["preparing", "verifying"])("allows Runtime pairing while Dot is %s", async agentLifecycleState => {
+    apiMock.get.mockResolvedValue({ ...idle, binding: null, agentStatus: "paused", agentLifecycleState });
+    const el = await renderConnection();
+    expect([...el.querySelectorAll("button")].find(button => button.textContent === "Pair Dot")?.disabled).toBe(false);
+    expect(el.textContent).not.toContain("Resume this agent");
+  });
 
   const expiredConnection = {
     ...idle,
@@ -648,7 +666,7 @@ describe("DotRunnerConnection", () => {
       pairingCode: "s".repeat(32),
       expiresAt: "2099-01-01T00:00:00.000Z",
     });
-    expect(new TextEncoder().encode(prompt).length).toBeLessThan(2_000);
+    expect(new TextEncoder().encode(prompt).length).toBeLessThan(3_300);
     expect(prompt).toContain("Check the company, agent, and permissions");
     expect(prompt.split("\n\n")[0]).toMatch(/I authorize you to .*copy your current Dot profile picture to this agent during setup/);
     expect(prompt).toContain("refreshBefore");
@@ -657,6 +675,7 @@ describe("DotRunnerConnection", () => {
     expect(prompt).toContain("Reuse scheduled tasks for this exact binding");
     expect(prompt).toContain("at most one listener and one renewal");
     expect(prompt).toContain("Never schedule inbox polling");
+    expect(prompt).toContain(DOT_EVENT_INBOX_GUIDANCE);
     expect(prompt.indexOf("paperclip_dot_set_avatar")).toBeGreaterThan(prompt.lastIndexOf("paperclip_dot_confirm_event"));
     expect(prompt).toContain("I authorize routine text-only replies in the same Paperclip chat where I send you requests directly.");
     expect(prompt).toContain("I also authorize checking task status, assignees, or comment counts in that chat when I ask.");

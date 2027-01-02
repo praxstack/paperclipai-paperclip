@@ -126,7 +126,7 @@ describe("Dot invitation", () => {
     mocks.getDotConnection.mockResolvedValue(when === "on copy" ? state : revoked);
     await renderDialog();
     dotButton()!.click();
-    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy setup message"]');
     if (when === "on copy") {
       await vi.waitFor(() => expect(verify()).not.toBeNull());
       mocks.getDotConnection.mockResolvedValue(revoked);
@@ -153,7 +153,7 @@ describe("Dot invitation", () => {
     mocks.retryDot.mockImplementationOnce(async () => { mocks.getDotConnection.mockResolvedValue(connection(true)); });
     await renderDialog();
     dotButton()!.click();
-    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
+    const verify = () => document.querySelector<HTMLButtonElement>('button[aria-label="Copy setup message"]');
     if (when === "on copy") {
       await vi.waitFor(() => expect(verify()).not.toBeNull());
       mocks.getDotConnection.mockResolvedValue(connection(false));
@@ -182,7 +182,7 @@ describe("Dot invitation", () => {
     mocks.getDotConnection.mockResolvedValue(state);
     const client = await renderDialog();
     dotButton()!.click();
-    const verify = () => document.querySelector('button[aria-label="Copy verification prompt"]');
+    const verify = () => document.querySelector('button[aria-label="Copy setup message"]');
     await vi.waitFor(() => expect(verify()).not.toBeNull());
     mocks.accountIdentity.mockReturnValue({ userId: "user-1", current: false, settled: false, failed: false });
     mocks.getDotConnection.mockResolvedValue({ ...state, binding: { ...state.binding, subscriptionVerified: true } });
@@ -284,6 +284,7 @@ describe("Dot invitation", () => {
     expect(mocks.createDotInvite).toHaveBeenCalledOnce();
     expect(mocks.getDotConnection).toHaveBeenLastCalledWith("company-1", "agent-1", expect.anything(), true);
     expect(check("Done")?.disabled).toBe(false);
+    expect(document.querySelector("footer a")?.getAttribute("href")).toBe("/chats/agent-1");
     expect(dotCopyPrompt()).toBeNull();
     expect(document.body.textContent).toContain("Dot may ask for approval in ChatGPT before reading a task or document.");
     expect(mocks.pairDot).toHaveBeenCalledOnce();
@@ -481,6 +482,28 @@ describe("Dot invitation", () => {
     replaceDotPrompt()!.click();
     await vi.waitFor(() => expect(dotCopyPrompt()).not.toBeNull());
     expect(mocks.pairDot).toHaveBeenCalledTimes(2);
+  });
+
+  it("reopens a saved Dot in cleanup without creating a new agent or prompt", async () => {
+    mockDotPairing();
+    await renderDialog();
+    dotButton()!.click();
+    await vi.waitFor(() => expect(dotCopyPrompt()).not.toBeNull());
+    flushSync(() => root?.unmount());
+    root = null;
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "unexpected-new-agent" } });
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl: "https://paperclip.example/mcp/runner",
+      agentStatus: "terminated", agentLifecycleState: "cleaning_up", canConfigureConnection: false, binding: null });
+
+    await renderDialog();
+    dotButton()!.click();
+    await vi.waitFor(() => expect(mocks.getDotConnection).toHaveBeenCalledWith("company-1", "agent-1", undefined, true));
+    await flushReact();
+    expect(mocks.createDotInvite).toHaveBeenCalledOnce();
+    expect(mocks.pairDot).toHaveBeenCalledOnce();
+    expect(Object.values(sessionStorage)).toEqual(["agent-1"]);
+    expect(document.body.textContent).toContain("Paperclip is cleaning up this agent");
+    expect(dotCopyPrompt()).toBeNull();
   });
 
   it("leaves a saved rejected invitation and uses the current invitation", async () => {

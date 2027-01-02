@@ -42,7 +42,7 @@ import express from "express";
 import request from "supertest";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { assets, authUsers, budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, companies, companyMemberships, principalPermissionGrants, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns, mcpOauthGrants, mcpOauthTokens, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issueTreeHolds, issues, nativeRunResults, nativeRunFinalizations, mcpEventDeliveries, mcpEventSubscriptions, issueThreadInteractions } from "@paperclipai/db";
-import { ISSUE_REFERENCE_IDENTIFIER_RE } from "@paperclipai/shared";
+import { DOT_EVENT_INBOX_GUIDANCE, ISSUE_REFERENCE_IDENTIFIER_RE } from "@paperclipai/shared";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { idleMcpHistoryChecks } from "../services/public-mcp/idle-history-proof.js";
@@ -109,6 +109,7 @@ describe("durable Dot Runner integration", () => {
       expect(await heartbeat.getRun(assignment.runId)).toMatchObject({ status: "succeeded" });
       const runHash = createHash("sha256").update(assignment.runId).digest("hex").slice(0, 12);
       const observed = calls().map(span => span.attributes);
+      expect(observed.every(entry => entry["paperclip.mcp.inbox_assignment_view"] === undefined)).toBe(true);
       const expected = {
         "paperclip.task.run.run_id": runHash,
         "paperclip.mcp.request_to_call_ms": expect.any(Number),
@@ -131,7 +132,14 @@ describe("durable Dot Runner integration", () => {
       "openai_dot", prompt, "paperclip", undefined, false, false,
     );
     try {
-      const named = (await createDotRunnerMcpTools(db).listTools(f.principal)).find(tool => tool.name === "paperclip_dot_inbox");
+      const calls = captureAgentCalls();
+      const listed = await createDotRunnerMcpTools(db, undefined, undefined, async () => {
+        throw new Error("Unexpected direct dispatch");
+      }).listTools(f.principal);
+      expect(listed.map(tool => tool.name)).toContain("paperclip_dot_create_task");
+      expect(listed.filter(tool => tool.name.startsWith("paperclip_dot_") && tool.annotations.openWorldHint).map(tool => tool.name))
+        .toEqual(["paperclip_dot_tool"]);
+      const named = listed.find(tool => tool.name === "paperclip_dot_inbox");
       expect(named?.inputSchema.properties).toHaveProperty("assignmentView.const", "compact_direct_chat");
       const read = await call("paperclip_dot_read", { assignmentId });
       expect(read).not.toHaveProperty("offerView");
@@ -182,8 +190,30 @@ describe("durable Dot Runner integration", () => {
           const expected = await call("paperclip_dot_read", { assignmentId });
           expect((await inbox(options)).body.result.structuredContent.result.pendingOffer.assignment).toEqual(expected);
         }
+        await setProjection(JSON.stringify({ ...fullModel, task: { ...fullModel.task, prompt: "[REDACTED]" } }));
+        const restricted = await inbox(options);
+        expect(restricted.body.result.structuredContent.result.pendingOffer).toMatchObject({ assignmentId });
+        expect(restricted.body.result.structuredContent.result.pendingOffer).not.toHaveProperty("assignment");
       } finally {
         await setProjection(assignment.projection.text as string);
+      }
+      const entries = calls().filter(span => span.attributes["paperclip.mcp.tool"] === "paperclip_dot_inbox");
+      const runHash = createHash("sha256").update(assignment.runId).digest("hex").slice(0, 12);
+      expect(entries.map(({ attributes }) => [
+        attributes["paperclip.task.run.run_id"], attributes["paperclip.mcp.include_assignment"],
+        attributes["paperclip.mcp.inbox_offer"], attributes["paperclip.mcp.inbox_assignment_view"],
+      ])).toEqual([
+        [runHash, true, "inline", "ordinary"],
+        [runHash, true, "inline", "compact"],
+        [runHash, false, "reference", undefined],
+        [runHash, true, "inline", "compact_fallback"],
+        [runHash, true, "inline", "compact_fallback"],
+        [runHash, true, "inline", "compact_fallback"],
+        [runHash, true, "reference", "compact_reference"],
+      ]);
+      const attributes = JSON.stringify(entries.map(span => span.attributes));
+      for (const value of [assignmentId, assignment.runId, prompt, "A changed guide."]) {
+        expect(attributes).not.toContain(value);
       }
       expect(await f.db.select().from(dotRunnerOperations).where(eq(dotRunnerOperations.assignmentId, assignmentId))).toEqual([]);
     } finally {
@@ -238,7 +268,7 @@ describe("durable Dot Runner integration", () => {
       try {
         await heldRead.waitForForward();
         expect(await client("paperclip_dot_operation_status", { assignmentId, requestId: readId })).toEqual({
-          status: "reserved", requestId: readId,
+          status: "reserved", assignmentId, requestId: readId, message: expect.stringContaining("paperclip_dot_operation_status"),
         });
       } finally {
         heldRead.release();
@@ -285,7 +315,8 @@ describe("durable Dot Runner integration", () => {
       };
       expect(entries("inbox").map(span => span.attributes)).toEqual([
         { ...inbox, "paperclip.task.run.run_id": runHash, "paperclip.mcp.include_assignment": false, "paperclip.mcp.inbox_offer": "reference" },
-        { ...inbox, "paperclip.task.run.run_id": runHash, "paperclip.mcp.include_assignment": true, "paperclip.mcp.inbox_offer": "inline" },
+        { ...inbox, "paperclip.task.run.run_id": runHash, "paperclip.mcp.include_assignment": true,
+          "paperclip.mcp.inbox_offer": "inline", "paperclip.mcp.inbox_assignment_view": "ordinary" },
         { ...inbox, "paperclip.mcp.include_assignment": false, "paperclip.mcp.inbox_offer": "none" },
       ]);
       expect(spans.every(span => !span.parentSpanContext && !span.events.length)).toBe(true);
@@ -394,18 +425,26 @@ describe("durable Dot Runner integration", () => {
     await activeDotCallbackOffer(f);
     const queries: string[] = [];
     const measured = drizzle(db.$client, { schema: db._.fullSchema, logger: { logQuery: sql => queries.push(sql) } }) as typeof db;
-    // An operator starts an event test after the follow-up scan, before the
-    // worker reads the mailbox. Both writes use real, committed transactions.
-    const transaction = measured.transaction.bind(measured);
+    const select = measured.select.bind(measured);
     let requested = false;
-    vi.spyOn(measured, "transaction").mockImplementation(async (work, config) => {
-      const start = queries.length;
-      const result = await transaction(work, config);
-      if (!requested && queries.slice(start).some(q => q.includes('join "issue_comments"'))) {
-        requested = true;
-        await f.broker.challenge(f.company.id, f.agent.id);
+    vi.spyOn(measured, "select").mockImplementation(fields => {
+      const builder = select(fields);
+      if (fields?.item === dotMailboxItems) {
+        const from = builder.from.bind(builder);
+        vi.spyOn(builder, "from").mockImplementation(table => {
+          const mailboxRead = from(table);
+          const execute = mailboxRead.execute.bind(mailboxRead);
+          vi.spyOn(mailboxRead, "execute").mockImplementation(async () => {
+            if (!requested) {
+              requested = true;
+              await f.broker.challenge(f.company.id, f.agent.id);
+            }
+            return execute();
+          });
+          return mailboxRead;
+        });
       }
-      return result;
+      return builder;
     });
     const calls: string[] = [];
     const worker = createPublicMcpEvents(measured, f.oauth, async () => { throw new Error("Unexpected direct dispatch"); }, {
@@ -421,7 +460,7 @@ describe("durable Dot Runner integration", () => {
       expect(requested).toBe(true);
       expect(calls.toSorted()).toEqual(["assignment", "readiness_challenge"]);
       const locks = queries.filter(query => /from "dot_agent_bindings".*for update/i.test(query));
-      expect(locks).toHaveLength(1);
+      expect(locks).toEqual([]);
       await worker.tick({ after: null, ids: [`binding:${f.snapshot.bindingId}`] });
       expect(calls.toSorted()).toEqual(["assignment", "readiness_challenge"]);
       const item = (await f.broker.mailbox(f.principal)).items.findLast(row => row.kind === "readiness_challenge");
@@ -1298,6 +1337,7 @@ describe("durable Dot Runner integration", () => {
         resource: f.oauth.config.resource, code: new URL(freshConsent.redirectUrl).searchParams.get("code"), code_verifier: freshVerifier });
       const paired = await f.broker.pair(await f.oauth.authenticate(freshTokens.access_token), pairing.pairingCode);
       expect(paired.eventInstructions).toContain("refreshBefore");
+      expect(paired.eventInstructions).toContain(DOT_EVENT_INBOX_GUIDANCE);
 
       await db.update(mcpEventSubscriptions).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(mcpEventSubscriptions.bindingId, f.snapshot.bindingId));
       await expect(f.broker.snapshot(f.company.id, f.agent.id, f.snapshot.bindingId)).rejects.toThrow("event subscription expired");
@@ -3464,6 +3504,20 @@ describe("durable Dot Runner integration", () => {
       else expect(inbox).not.toHaveProperty("pendingOffer");
       await expect(f.broker.operation(f.principal, assignmentId, requestId, "accept", {}))
         .resolves.toMatchObject({ status: "pending", requestId });
+      const unresolved = (state: "reserved" | "admitted") => ({
+        outcome: "completed",
+        result: {
+          status: state, assignmentId, requestId,
+          message: expect.stringMatching(new RegExp(`only paperclip_${prefix}_operation_status.*same assignmentId and requestId`)),
+        },
+      });
+      await expect(status()).resolves.toEqual(unresolved("reserved"));
+      const disconnect = await port.attach(async () => {}, undefined, true);
+      try {
+        await vi.waitFor(async () => expect(await status()).toEqual(unresolved("admitted")), { timeout: 4_000 });
+      } finally {
+        await disconnect();
+      }
       await port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding: { ...f.snapshot, runId: run.id,
         normalizedSessionId: assignment.normalizedSessionId, turnId: assignment.turnId, assignmentRevision: assignment.revision },
         outcome: { status: "accepted" } } } as Parameters<typeof port.settle>[0]);
@@ -3500,7 +3554,7 @@ describe("durable Dot Runner integration", () => {
       } finally {
         unsubscribe();
       }
-      await expect(status()).resolves.toMatchObject({ result: { status: "accepted" } });
+      await expect(status()).resolves.toEqual({ outcome: "completed", result: { status: "accepted" } });
       expect(await receipts()).toEqual([{ requestId, observedAt: provider === "grok_bot" ? expect.any(Date) : null }]);
       expect(send).not.toHaveBeenCalled();
       await db.update(heartbeatRuns).set({ resultJson: stop }).where(eq(heartbeatRuns.id, run.id));
@@ -4699,6 +4753,7 @@ describe("durable Dot Runner integration", () => {
       ))).toMatchObject([{ action: "duet.intake_created", details: { provider: "claude_duet", bindingId: f.snapshot.bindingId } }]);
       expect(work.accounting).toEqual({ usage: null, cost: null });
       expect(f.received).toEqual([]);
+      expect(work.completionInstructions).toMatch(/pending, reserved or admitted.*paperclip_duet_operation_status.*result\.completionReport.*paperclip_duet_finish/);
       expect(work.tools.map((tool: { operationId: string }) => tool.operationId)).not.toContain("call_api");
       const invoke = async (requestId: string, name: string, input: Record<string, unknown>) => {
         const receipt = await call("paperclip_duet_tool", { assignmentId, requestId, name, arguments: input });

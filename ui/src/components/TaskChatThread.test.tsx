@@ -23,7 +23,7 @@ import {
 import type { TranscriptEntry } from "@/adapters";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
-import { QUEUED_START_GRACE_MS } from "./task-chat/useWaitingToStart";
+import { DOT_PICKUP_HINT_GRACE_MS, QUEUED_START_GRACE_MS } from "./task-chat/useWaitingToStart";
 import { IssueChatThread } from "./IssueChatThread";
 import { TailOpeningHeaderContext, TaskChatAgentIdentity, TaskChatBubble, TaskTranscriptAgents } from "./task-chat/TaskChatBubble";
 import { groupFastReplies } from "./task-chat/task-chat-adapter";
@@ -2314,9 +2314,12 @@ describe("TaskChatThread runtime transcript selection", () => {
     const connectionLink = () => container.querySelector('a[href="/agents/waiting-agent/runtime"]');
     const status = () => container.querySelector('[data-testid="task-chat-turn-status-header"]')?.textContent;
     const waitingLabel = `Waiting for ${name}`;
+    const graceMs = provider === "openai_dot" ? DOT_PICKUP_HINT_GRACE_MS : QUEUED_START_GRACE_MS;
+    const beforeHint = provider === "openai_dot" ? "1m 29s" : "29s";
+    const atHint = provider === "openai_dot" ? "1m 30s" : "30s";
     vi.useFakeTimers();
     try {
-      const offeredAt = new Date(Date.now() - QUEUED_START_GRACE_MS + 1_000).toISOString();
+      const offeredAt = new Date(Date.now() - graceMs + 1_000).toISOString();
       const execution: ExecutionProjection = {
         phase: "waiting_for_provider", label: waitingLabel, cause: null, canStop: true,
         lastConfirmedActivityAt: offeredAt,
@@ -2325,17 +2328,17 @@ describe("TaskChatThread runtime transcript selection", () => {
       };
       const activeRun = { ...run, execution, createdAt: offeredAt, startedAt: offeredAt };
       renderThread({ ...props, activeRun });
-      expect.soft(status()).toBe(`${waitingLabel} · 29s`);
+      expect.soft(status()).toBe(`${waitingLabel} · ${beforeHint}`);
       expect.soft(container.textContent?.split(waitingLabel)).toHaveLength(2);
       expect(connectionLink()).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
       expect(connectionLink()?.textContent).toBe(`View ${name} connection`);
-      expect(status()).toBe(`${waitingLabel} · 30s`);
+      expect(status()).toBe(`${waitingLabel} · ${atHint}`);
       expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')?.disabled).toBe(false);
 
       render(<TaskChatThread key="reopened" {...props} activeRun={activeRun} />);
       expect(connectionLink()?.textContent).toBe(`View ${name} connection`);
-      expect(status()).toBe(`${waitingLabel} · 30s`);
+      expect(status()).toBe(`${waitingLabel} · ${atHint}`);
       expect(container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')?.disabled).toBe(false);
       renderThread({ ...props, activeRun: { ...run, execution: { ...execution, lastConfirmedActivityAt: null } } });
       expect(status()).toBe(waitingLabel);
@@ -2438,7 +2441,7 @@ describe("TaskChatThread runtime transcript selection", () => {
     const agent = { ...grokRunnerAgent(run.agentId), name: "Dot", urlKey: "dot", adapterConfig: { provider: "openai_dot" } };
     const execution: ExecutionProjection = {
       phase: "waiting_for_provider", label: "Waiting for Dot", cause: null, canStop: true,
-      lastConfirmedActivityAt: new Date(Date.now() - QUEUED_START_GRACE_MS - 1_000).toISOString(),
+      lastConfirmedActivityAt: new Date(Date.now() - DOT_PICKUP_HINT_GRACE_MS - 1_000).toISOString(),
       retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null,
       permittedActions: [], predecessorRunId: null, successorRunId: null,
     };
@@ -3117,6 +3120,25 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(onAdd).not.toHaveBeenCalled();
   });
 
+  it.each(["queued", "waiting_for_provider"] as const)("explains a %s request while Muse is asleep without asking for a manual check", phase => {
+    const run = nativeRunningRun();
+    const muse = museRunnerAgent(run.agentId);
+    const queued = phase === "queued";
+    const startedAt = new Date(Date.now() - 120_000).toISOString();
+    const execution: ExecutionProjection = {
+      phase, label: "Waiting for Muse to wake", cause: "muse_receiver_wait", canStop: true,
+      museAsleep: true,
+      lastConfirmedActivityAt: queued ? null : startedAt, retryAt: null, attempt: 0, maxAttempts: 3, recoveryOwner: null,
+      nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+    };
+    renderThread({ comments: [], onAdd: vi.fn(async () => {}), onCancelRun: vi.fn(async () => {}), issueStatus: "todo",
+      agentMap: new Map([[muse.id, muse]]), activeRun: { ...run, status: queued ? "queued" : "running",
+        startedAt: queued ? null : startedAt, createdAt: startedAt, execution } });
+    expect(container.textContent).toContain("Waiting for Muse to wake");
+    expect(container.textContent).toContain("If its paperclip-wake schedule is on");
+    expect(container.textContent).not.toMatch(/Check the connection for details|pickup --brief|main chat|Offer task in Muse/);
+  });
+
   it.each([
     { runtimeMode: "legacy" as const, adapterType: "" },
     { runtimeMode: "native" as const, adapterType: "paperclip_runner" },
@@ -3188,10 +3210,10 @@ describe("TaskChatThread runtime transcript selection", () => {
   });
 
   it.each([
-    { conversationMode: false, adapterType: "paperclip_runner" },
-    { conversationMode: true, adapterType: "paperclip_runner" },
-    { conversationMode: true, adapterType: "" },
-  ])("guides inspection of a presented Muse offer until Stop (chat: $conversationMode, adapter: $adapterType)", async ({ conversationMode, adapterType }) => {
+    { conversationMode: false, adapterType: "paperclip_runner", ageMs: 0 },
+    { conversationMode: true, adapterType: "paperclip_runner", ageMs: 0 },
+    { conversationMode: true, adapterType: "", ageMs: 341_000 },
+  ])("guides inspection of a presented Muse offer until Stop (chat: $conversationMode, age: $ageMs)", async ({ conversationMode, adapterType, ageMs }) => {
     const run = { ...nativeRunningRun(), adapterType };
     const muse = museRunnerAgent(run.agentId);
     const onCancelRun = vi.fn(async () => {});
@@ -3202,7 +3224,7 @@ describe("TaskChatThread runtime transcript selection", () => {
         phase: stopping ? "finishing" : "waiting_for_provider", canStop: !stopping,
         cause: stopping ? "muse_stopping" : "muse_offer_presented",
         label: stopping ? "Stopping in Paperclip" : "Awaiting Muse acceptance",
-        lastConfirmedActivityAt: new Date(Date.now() - 341_000).toISOString(), retryAt: null, attempt: 1, maxAttempts: 3,
+        lastConfirmedActivityAt: new Date(Date.now() - ageMs).toISOString(), retryAt: null, attempt: 1, maxAttempts: 3,
         recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
       } },
     });
@@ -3210,13 +3232,15 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).toContain("Awaiting Muse acceptance");
     expect(container.textContent).toContain("Paperclip can’t confirm delivery");
     expect(container.textContent).toContain("inspect the original offer");
+    expect(container.textContent).toContain("Don’t repeat pickup");
+    expect(container.textContent).toContain("If the saved offer is missing or you’re unsure, use Stop");
     expect(container.textContent).not.toMatch(/pickup --brief|paused for review|detector check/);
     expect(container.querySelector('a[href="https://muse.ai"]')?.textContent).toBe("Muse’s main chat");
     const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
     await act(async () => { stop()!.click(); });
     show(true);
     expect(container.textContent?.match(/Stopping in Paperclip/g)).toHaveLength(1);
-    expect(container.textContent).not.toMatch(/Working|inspect the original|pickup --brief/);
+    expect(container.textContent).not.toMatch(/Working|inspect the original|pickup --brief|saved offer is missing/);
     expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
     expect(stop()).toBeNull();
     expect(onCancelRun).toHaveBeenCalledOnce();
